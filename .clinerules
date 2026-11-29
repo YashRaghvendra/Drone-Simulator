@@ -1,0 +1,18 @@
+# Aegis Engine .clinerules
+
+## Core Rules & Guidelines
+1. **Scope & Isolation**: 
+   - Never touch unrelated files or outside the monorepo structure.
+   - Keep all 4 DAA algorithms strictly isolated in `/client/src/algorithms/`:
+     - `Quadtree.ts` (Divide & Conquer)
+     - `GreedyAllocator.ts` (Greedy Algorithm)
+     - `DPPathfinder.ts` (Dynamic Programming)
+     - `BacktrackingSolver.ts` (Backtracking)
+2. **Network / Socket.io**:
+   - Never hardcode `localhost` in client connection strings; always use `window.location.hostname` (or dynamic port/hostname configuration) to support 2-laptop local Wi-Fi multiplayer testing.
+3. **Architecture & Tech Stack**:
+   - `/client`: Vite + React + TypeScript + Tailwind CSS + Lucide Icons + HTML5 Canvas (60 FPS).
+   - `/server`: Node.js + Express + Socket.io.
+4. **Incremental Execution**:
+   - Perform work step-by-step as requested by the user and stop after each step for review.
+   - Verify builds and functionality at each step.
