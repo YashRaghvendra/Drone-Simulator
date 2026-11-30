@@ -19,7 +19,8 @@ const ENGAGEMENT_RANGE = 350;
 const CITY_ENGAGEMENT_RADIUS = 580;
 const DP_GRID_CELL_SIZE = 240;
 const INITIAL_HEADING = -Math.PI / 2;
-const INITIAL_CONVOY_COUNT = 32;
+const INITIAL_CONVOY_GROUP_COUNT = 16;
+const INITIAL_STANDALONE_TRUCK_COUNT = 22;
 const AUTOPILOT_CRUISE_SPEEDS: Record<DroneId, number> = {
   'alpha-1': 180 * 0.75,
   'bravo-2': 180 * 0.75,
@@ -351,56 +352,100 @@ const RADAR_SITES = RADAR_SITE_LAYOUT.map((site, index) => {
   };
 });
 
+type CityRoamerTarget = Target & {
+  isCityRoamer: true;
+  cityId: string;
+  patrolDirection: 1 | -1;
+  patrolWaypoints: Vector2D[];
+  patrolSegmentIndex: number;
+  patrolSegmentProgress: number;
+};
+
+function isCityRoamerTarget(target: Target): target is CityRoamerTarget {
+  return 'isCityRoamer' in target &&
+    target.isCityRoamer === true &&
+    'cityId' in target &&
+    'patrolDirection' in target &&
+    'patrolWaypoints' in target &&
+    'patrolSegmentIndex' in target &&
+    'patrolSegmentProgress' in target;
+}
+
 function createConvoys(): Target[] {
-  const alphaCity = CITIES[0];
-  const bravoCity = CITIES.reduce((farthest, city) =>
-    Math.hypot(city.center.x - alphaCity.center.x, city.center.y - alphaCity.center.y) >
-      Math.hypot(farthest.center.x - alphaCity.center.x, farthest.center.y - alphaCity.center.y)
-      ? city
-      : farthest
-  );
   const placements: Array<{
     route: HighwayRoute;
     routeProgress: number;
     routeDirection: 1 | -1;
+    position: Vector2D;
+    routeSpeed: number;
   }> = [];
 
-  for (const city of [alphaCity, bravoCity]) {
-    const incidentRoutes = HIGHWAY_ROUTES.filter((route) => route.cityIds.includes(city.id)).slice(0, 2);
-    for (const route of incidentRoutes) {
-      const isStartCity = route.cityIds[0] === city.id;
-      const cityLegLength = city.radius - CITY_RING_INSET;
-      for (const [slot, fraction] of [0.18, 0.55].entries()) {
-        placements.push({
-          route,
-          routeProgress: isStartCity
-            ? cityLegLength * fraction
-            : getRouteLength(route) - cityLegLength * fraction,
-          routeDirection: (slot === 0) === isStartCity ? 1 : -1,
-        });
-      }
+  for (let convoyIndex = 0; convoyIndex < INITIAL_CONVOY_GROUP_COUNT; convoyIndex++) {
+    const route = HIGHWAY_ROUTES[convoyIndex % HIGHWAY_ROUTES.length];
+    const routeLength = getRouteLength(route);
+    const truckCount = convoyIndex < INITIAL_CONVOY_GROUP_COUNT / 2 ? 4 : 3;
+    const centerProgress = routeLength * (0.28 + (convoyIndex % 4) * 0.13);
+    const routeDirection = convoyIndex % 2 === 0 ? 1 : -1;
+    const routeSpeed = 42 + (convoyIndex % 4) * 5;
+
+    for (let truckIndex = 0; truckIndex < truckCount; truckIndex++) {
+      const routeProgress = centerProgress + (truckIndex - (truckCount - 1) / 2) * 65;
+      const routePoint = getRoutePoint(route, routeProgress);
+      placements.push({
+        route,
+        routeProgress,
+        routeDirection,
+        position: routePoint.position,
+        routeSpeed,
+      });
     }
   }
 
-  const remainingCount = INITIAL_CONVOY_COUNT - placements.length;
-  const slotsPerRoute = Math.ceil(remainingCount / HIGHWAY_ROUTES.length);
-  for (let index = 0; index < remainingCount; index++) {
-    const route = HIGHWAY_ROUTES[index % HIGHWAY_ROUTES.length];
-    const slot = Math.floor(index / HIGHWAY_ROUTES.length);
-    placements.push({
-      route,
-      routeProgress: getRouteLength(route) * (slot + 1) / (slotsPerRoute + 1),
-      routeDirection: index % 2 === 0 ? 1 : -1,
-    });
+  const soloCandidates = HIGHWAY_ROUTES.flatMap((route, routeIndex) =>
+    [0.08, 0.16, 0.24, 0.32, 0.4, 0.48, 0.56, 0.64, 0.72, 0.8, 0.88, 0.96]
+      .map((fraction, fractionIndex) => {
+        const routeProgress = getRouteLength(route) * fraction;
+        const routePoint = getRoutePoint(route, routeProgress);
+        return {
+          route,
+          routeProgress,
+          routeDirection: (routeIndex + fractionIndex) % 2 === 0 ? 1 as const : -1 as const,
+          position: routePoint.position,
+          routeSpeed: 42 + ((routeIndex + fractionIndex) % 4) * 5,
+        };
+      })
+  );
+  const selectedSoloCandidates = new Set<(typeof soloCandidates)[number]>();
+
+  while (selectedSoloCandidates.size < INITIAL_STANDALONE_TRUCK_COUNT) {
+    let bestCandidate: (typeof soloCandidates)[number] | undefined;
+    let bestDistance = -Infinity;
+    for (const candidate of soloCandidates) {
+      if (selectedSoloCandidates.has(candidate)) continue;
+      const nearestTruckDistance = Math.min(...placements.map((placement) =>
+        Math.hypot(
+          candidate.position.x - placement.position.x,
+          candidate.position.y - placement.position.y
+        )
+      ));
+      if (nearestTruckDistance >= 220 && nearestTruckDistance > bestDistance) {
+        bestCandidate = candidate;
+        bestDistance = nearestTruckDistance;
+      }
+    }
+    if (!bestCandidate) {
+      throw new Error('Could not place all standalone trucks with the required spacing');
+    }
+    placements.push(bestCandidate);
+    selectedSoloCandidates.add(bestCandidate);
   }
 
-  return placements.map(({ route, routeProgress, routeDirection }, index) => {
-    const routeSpeed = 42 + (index % 4) * 5;
+  const highwayTrucks: Target[] = placements.map(({ route, routeProgress, routeDirection, position, routeSpeed }, index) => {
     const routePoint = getRoutePoint(route, routeProgress);
     return {
       id: `convoy-${String(index + 1).padStart(2, '0')}`,
       type: 'CONVOY',
-      position: routePoint.position,
+      position,
       velocity: {
         x: routePoint.direction.x * routeSpeed * routeDirection,
         y: routePoint.direction.y * routeSpeed * routeDirection,
@@ -417,6 +462,79 @@ function createConvoys(): Target[] {
       routeSpeed,
     };
   });
+  const cityTrucks: CityRoamerTarget[] = CITIES.flatMap((city, cityIndex) =>
+    [0, 1, 2].map((truckIndex) => {
+      const streetGrid = city.radius > 800
+        ? [
+            { x: 360, y: 540 },
+            { x: -360, y: 540 },
+            { x: -360, y: 360 },
+            { x: -540, y: 360 },
+            { x: -540, y: -360 },
+            { x: -360, y: -360 },
+            { x: -360, y: -540 },
+            { x: 360, y: -540 },
+            { x: 360, y: -360 },
+            { x: 540, y: -360 },
+            { x: 540, y: 360 },
+            { x: 360, y: 360 },
+          ]
+        : [
+            { x: 360, y: 360 },
+            { x: -360, y: 360 },
+            { x: -360, y: -360 },
+            { x: 360, y: -360 },
+          ];
+      const patrolWaypoints = streetGrid.map((offset) => ({
+        x: city.center.x + offset.x,
+        y: city.center.y + offset.y,
+      }));
+      const segmentLengths = patrolWaypoints.map((waypoint, index) => {
+        const nextWaypoint = patrolWaypoints[(index + 1) % patrolWaypoints.length];
+        return Math.hypot(nextWaypoint.x - waypoint.x, nextWaypoint.y - waypoint.y);
+      });
+      let patrolSegmentIndex = 0;
+      let patrolSegmentProgress = segmentLengths.reduce((total, length) => total + length, 0) *
+        truckIndex / 3;
+      while (patrolSegmentProgress >= segmentLengths[patrolSegmentIndex]) {
+        patrolSegmentProgress -= segmentLengths[patrolSegmentIndex];
+        patrolSegmentIndex = (patrolSegmentIndex + 1) % patrolWaypoints.length;
+      }
+      const segmentStart = patrolWaypoints[patrolSegmentIndex];
+      const segmentEnd = patrolWaypoints[(patrolSegmentIndex + 1) % patrolWaypoints.length];
+      const segmentLength = segmentLengths[patrolSegmentIndex];
+      const segmentFraction = patrolSegmentProgress / segmentLength;
+      const position = {
+        x: segmentStart.x + (segmentEnd.x - segmentStart.x) * segmentFraction,
+        y: segmentStart.y + (segmentEnd.y - segmentStart.y) * segmentFraction,
+      };
+      const routeSpeed = 24 + truckIndex * 3;
+      const patrolDirection = (cityIndex + truckIndex) % 2 === 0 ? 1 as const : -1 as const;
+      return {
+        id: `city-truck-${city.id}-${truckIndex + 1}`,
+        type: 'CONVOY' as const,
+        position,
+        velocity: {
+          x: (segmentEnd.x - segmentStart.x) / segmentLength * routeSpeed * patrolDirection,
+          y: (segmentEnd.y - segmentStart.y) / segmentLength * routeSpeed * patrolDirection,
+        },
+        radius: 18,
+        value: 65 + (truckIndex % 5) * 7,
+        risk: 0.25 + (truckIndex % 4) * 0.15,
+        health: 100,
+        destroyed: false,
+        routeId: `city-roam-${city.id}`,
+        routeSpeed,
+        isCityRoamer: true as const,
+        cityId: city.id,
+        patrolDirection,
+        patrolWaypoints,
+        patrolSegmentIndex,
+        patrolSegmentProgress,
+      };
+    })
+  );
+  return [...highwayTrucks, ...cityTrucks];
 }
 
 function getWingmanFormationSlot(
@@ -519,6 +637,24 @@ interface AvoidanceObstacle {
   center: Vector2D;
   safeRadius: number;
 }
+
+type TangentialAvoidanceCache = Map<DroneId, {
+  goal: Vector2D;
+  direction: Vector2D | null;
+  obstacleKey: string;
+}>;
+type AutopilotPathCache = Map<DroneId, {
+  goal: Vector2D;
+  waypoints: Vector2D[];
+  obstacleKey: string;
+}>;
+type DaaAllocationCache = {
+  assignmentMode: 'GREEDY' | 'HUNGARIAN';
+  greedyRes: ReturnType<typeof executeGreedyAllocator>;
+  assignment: ReturnType<typeof solveOptimalAssignment>;
+  hungarianMs: number;
+  greedyDistance: number;
+};
 
 function lineIntersectsCircle(start: Vector2D, end: Vector2D, center: Vector2D, radius: number): boolean {
   const segmentX = end.x - start.x;
@@ -633,6 +769,51 @@ function getTangentialAvoidanceVelocity(
   return blendedMagnitude > 0.001
     ? { x: (blendedX / blendedMagnitude) * baseSpeed, y: (blendedY / blendedMagnitude) * baseSpeed }
     : { x: desiredDirection.x * baseSpeed, y: desiredDirection.y * baseSpeed };
+}
+
+function getCachedTangentialAvoidanceVelocity(
+  position: Vector2D,
+  goal: Vector2D,
+  heading: number,
+  currentVelocity: Vector2D,
+  droneId: DroneId,
+  obstacles: AvoidanceObstacle[],
+  baseSpeed: number,
+  reevaluate: boolean,
+  obstacleKey: string,
+  cache: TangentialAvoidanceCache
+): Vector2D | null {
+  let cached = cache.get(droneId);
+  const goalChanged = cached && Math.hypot(
+    goal.x - cached.goal.x,
+    goal.y - cached.goal.y
+  ) > 75;
+  if (reevaluate || !cached || cached.obstacleKey !== obstacleKey || goalChanged) {
+    const avoidance = getTangentialAvoidanceVelocity(
+      position,
+      goal,
+      heading,
+      currentVelocity,
+      droneId,
+      obstacles,
+      baseSpeed
+    );
+    const magnitude = avoidance ? Math.hypot(avoidance.x, avoidance.y) : 0;
+    cached = {
+      goal: { ...goal },
+      direction: magnitude > 0.001 && avoidance
+        ? { x: avoidance.x / magnitude, y: avoidance.y / magnitude }
+        : null,
+      obstacleKey,
+    };
+    cache.set(droneId, cached);
+    return avoidance;
+  }
+  if (!cached.direction) return null;
+  return {
+    x: cached.direction.x * baseSpeed,
+    y: cached.direction.y * baseSpeed,
+  };
 }
 
 function enforceNoFlyBoundary(
@@ -837,9 +1018,29 @@ function assignTargetLocks(
   });
 }
 
-function assignWingmanStrikeTargets(drones: Drone[], targets: Target[]): Drone[] {
+function isOutsideActiveRadarZones(target: Target, radarDomes: RadarDome[]): boolean {
+  return radarDomes.every((radar) =>
+    !radar.active ||
+    Math.hypot(
+      target.position.x - radar.position.x,
+      target.position.y - radar.position.y
+    ) >= radar.scanRadius + 25
+  );
+}
+
+function assignWingmanStrikeTargets(
+  drones: Drone[],
+  targets: Target[],
+  radarDomes: RadarDome[]
+): Drone[] {
   const survivingTargetIds = new Set(
-    targets.filter((target) => target.type === 'CONVOY' && !target.destroyed).map((target) => target.id)
+    targets
+      .filter((target) =>
+        target.type === 'CONVOY' &&
+        !target.destroyed &&
+        isOutsideActiveRadarZones(target, radarDomes)
+      )
+      .map((target) => target.id)
   );
   const claimedTargetIds = new Set<string>();
   for (const drone of drones) {
@@ -875,6 +1076,7 @@ function assignWingmanStrikeTargets(drones: Drone[], targets: Target[]): Drone[]
       .filter((target) =>
         target.type === 'CONVOY' &&
         !target.destroyed &&
+        isOutsideActiveRadarZones(target, radarDomes) &&
         target.id !== leader.targetLockId &&
         !claimedTargetIds.has(target.id) &&
         Math.hypot(
@@ -919,6 +1121,34 @@ function assignWingmanStrikeTargets(drones: Drone[], targets: Target[]): Drone[]
 }
 
 import { useKeyboardControls } from './useKeyboardControls';
+import { io } from 'socket.io-client';
+
+type MultiplayerRole = 'HOST' | 'CLIENT';
+type MultiplayerRadarSyncState = Pick<RadarDome, 'id' | 'rotation' | 'active' | 'fireCooldown'>;
+type MultiplayerSyncState = {
+  drones: SimulationState['drones'];
+  trucks: SimulationState['targets'];
+  missiles: SimulationState['activeSamMissiles'];
+  s400Sites: MultiplayerRadarSyncState[];
+  explosions: SimulationState['explosions'];
+  activeBombs: SimulationState['activeBombs'];
+  noFlyZones: SimulationState['noFlyZones'];
+  neutralizedCount: number;
+  isRunning: boolean;
+  isPaused: boolean;
+  missionStarted: boolean;
+  rtbActive: boolean;
+  missionComplete: boolean;
+  missionElapsedSec: number;
+  missionStatus: SimulationState['missionStatus'];
+  gameTime: number;
+};
+type RemoteInput = {
+  droneId: DroneId;
+  keys: Record<string, boolean>;
+  action?: 'BOMB' | 'RTB' | null;
+};
+
 export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNGARIAN') {
   const [state, setState] = useState<SimulationState>({
     drones: createInitialDrones(),
@@ -948,8 +1178,18 @@ export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNG
   });
 
   const [activeDroneId, setActiveDroneId] = useState<DroneId>('alpha-1');
+  const [role, setRole] = useState<MultiplayerRole | null>(null);
+  const [playerCount, setPlayerCount] = useState(0);
+  const [remoteIsRunning, setRemoteIsRunning] = useState(true);
   const suiteFrameRef = useRef(0);
+  const tangentialAvoidanceCacheRef = useRef<TangentialAvoidanceCache>(new Map());
+  const autopilotPathCacheRef = useRef<AutopilotPathCache>(new Map());
+  const daaAllocationCacheRef = useRef<DaaAllocationCache | null>(null);
   const assignmentModeRef = useRef(assignmentMode);
+  const socketRef = useRef<ReturnType<typeof io> | null>(null);
+  const remoteKeysRef = useRef<Record<string, boolean>>({});
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
 
   const keysRef = useKeyboardControls({
     activeDroneId,
@@ -961,8 +1201,229 @@ export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNG
 
   const stateRef = useRef(state);
   stateRef.current = state;
+
+  useEffect(() => {
+    const socket = io(window.location.origin);
+    socketRef.current = socket;
+
+    socket.on('role_assigned', (assignment: {
+      role: MultiplayerRole;
+      squad: 'ALPHA' | 'BRAVO';
+      defaultDroneId: LeaderDroneId;
+    }) => {
+      setRole(assignment.role);
+      setActiveDroneId(assignment.defaultDroneId);
+    });
+    socket.on('player_count', (count: number) => {
+      setPlayerCount(count);
+      if (count < 2) remoteKeysRef.current = {};
+    });
+    socket.on('sync_state', (sync: MultiplayerSyncState) => {
+      setRemoteIsRunning(sync.isRunning && !sync.isPaused);
+      setState((previous) => ({
+        ...previous,
+        drones: sync.drones,
+        targets: sync.trucks,
+        activeSamMissiles: sync.missiles,
+        radarDomes: previous.radarDomes.map((radar) => {
+          const syncedRadar = sync.s400Sites.find((site) => site.id === radar.id);
+          return syncedRadar ? { ...radar, ...syncedRadar } : radar;
+        }),
+        explosions: sync.explosions,
+        activeBombs: sync.activeBombs,
+        noFlyZones: sync.noFlyZones,
+        neutralizedCount: sync.neutralizedCount,
+        missionStarted: sync.missionStarted,
+        rtbActive: sync.rtbActive,
+        missionComplete: sync.missionComplete,
+        missionElapsedSec: sync.missionElapsedSec,
+        missionStatus: sync.missionStatus,
+        gameTime: sync.gameTime,
+      }));
+    });
+    socket.on('remote_input', (input: RemoteInput) => {
+      if (input.droneId !== 'bravo-2') return;
+      remoteKeysRef.current = {};
+      for (const [key, pressed] of Object.entries(input.keys)) {
+        if (pressed) remoteKeysRef.current[key] = true;
+      }
+      const hasMovementInput = ['W', 'A', 'S', 'D', 'ARROWUP', 'ARROWDOWN', 'ARROWLEFT', 'ARROWRIGHT']
+        .some((key) => input.keys[key]);
+
+      setState((previous) => {
+        let drones = previous.drones;
+        if (hasMovementInput) {
+          drones = drones.map((drone) => drone.id === 'bravo-2'
+            ? { ...drone, flightMode: 'MANUAL_OVERRIDE', targetId: null }
+            : drone);
+        }
+
+        if (input.action === 'RTB') {
+          if (!previous.missionStarted || previous.missionStatus !== 'ACTIVE') {
+            return drones === previous.drones ? previous : { ...previous, drones };
+          }
+          return {
+            ...previous,
+            rtbActive: true,
+            drones: drones.map((drone) => !drone.isDestroyed
+              ? {
+                  ...drone,
+                  rtbActive: true,
+                  targetId: null,
+                  targetLockId: null,
+                  activeBeams: [],
+                }
+              : drone),
+          };
+        }
+
+        if (
+          input.action !== 'BOMB' ||
+          previous.rtbActive ||
+          !previous.missionStarted ||
+          previous.missionStatus !== 'ACTIVE'
+        ) {
+          return drones === previous.drones ? previous : { ...previous, drones };
+        }
+
+        const bravo = drones.find((drone) => drone.id === 'bravo-2');
+        if (!bravo || bravo.isDestroyed || bravo.bombCooldown > 0) {
+          return drones === previous.drones ? previous : { ...previous, drones };
+        }
+        const lockedTarget = previous.targets.find((target) =>
+          (target.id === bravo.targetLockId || target.id === bravo.targetId) &&
+          target.type === 'CONVOY' &&
+          !target.destroyed &&
+          !previous.activeBombs.some((bomb) => bomb.targetId === target.id)
+        );
+        const target = lockedTarget ?? previous.targets
+          .filter((candidate) =>
+            candidate.type === 'CONVOY' &&
+            !candidate.destroyed &&
+            !previous.activeBombs.some((bomb) => bomb.targetId === candidate.id)
+          )
+          .sort((left, right) =>
+            Math.hypot(left.position.x - bravo.position.x, left.position.y - bravo.position.y) -
+            Math.hypot(right.position.x - bravo.position.x, right.position.y - bravo.position.y)
+          )[0];
+        if (!target) return drones === previous.drones ? previous : { ...previous, drones };
+
+        const bomb: ActiveBomb = {
+          id: `bomb-${bravo.id}-${Math.floor(previous.gameTime * 1000)}`,
+          droneId: bravo.id,
+          x: bravo.position.x,
+          y: bravo.position.y,
+          startX: bravo.position.x,
+          startY: bravo.position.y,
+          targetX: target.position.x,
+          targetY: target.position.y,
+          targetId: target.id,
+          elapsed: 0,
+          duration: 0.45,
+          squadColor: '#facc15',
+        };
+        return {
+          ...previous,
+          drones: drones.map((drone) => drone.id === 'bravo-2'
+            ? { ...drone, targetId: null, targetLockId: null, strikeTargetId: null, bombCooldown: 2.2 }
+            : drone),
+          activeBombs: [...previous.activeBombs, bomb],
+        };
+      });
+    });
+
+    return () => {
+      socket.disconnect();
+      socketRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (role !== 'HOST') return;
+    const syncInterval = window.setInterval(() => {
+      const current = stateRef.current;
+      socketRef.current?.emit('sync_state', {
+        drones: current.drones,
+        trucks: current.targets,
+        missiles: current.activeSamMissiles,
+        s400Sites: current.radarDomes.map(({ id, rotation, active, fireCooldown }) => ({
+          id,
+          rotation,
+          active,
+          fireCooldown,
+        })),
+        explosions: current.explosions,
+        activeBombs: current.activeBombs,
+        noFlyZones: current.noFlyZones,
+        neutralizedCount: current.neutralizedCount,
+        isRunning: isPlayingRef.current,
+        isPaused: !isPlayingRef.current,
+        missionStarted: current.missionStarted,
+        rtbActive: current.rtbActive,
+        missionComplete: current.missionComplete,
+        missionElapsedSec: current.missionElapsedSec,
+        missionStatus: current.missionStatus,
+        gameTime: current.gameTime,
+      });
+    }, 50);
+    return () => window.clearInterval(syncInterval);
+  }, [role]);
+
+  useEffect(() => {
+    if (role !== 'CLIENT') return;
+    const sendInput = (action: RemoteInput['action'] = null) => {
+      socketRef.current?.emit('remote_input', {
+        droneId: 'bravo-2',
+        keys: { ...remoteKeysRef.current },
+        action,
+      } satisfies RemoteInput);
+    };
+    const toInputKey = (event: KeyboardEvent) => {
+      if (event.code === 'Space') return 'SPACE';
+      if (event.code === 'Enter') return 'ENTER';
+      return event.key.toUpperCase();
+    };
+    const isEditableTarget = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      return Boolean(target && (
+        ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) ||
+        target.isContentEditable
+      ));
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (isEditableTarget(event)) return;
+      const key = toInputKey(event);
+      if (['W', 'A', 'S', 'D', 'ARROWUP', 'ARROWDOWN', 'ARROWLEFT', 'ARROWRIGHT'].includes(key)) {
+        remoteKeysRef.current[key] = true;
+        sendInput();
+      } else if (!event.repeat && (key === 'SPACE' || key === 'ENTER')) {
+        sendInput('BOMB');
+      } else if (!event.repeat && key === 'B') {
+        sendInput('RTB');
+      }
+    };
+    const handleKeyUp = (event: KeyboardEvent) => {
+      if (isEditableTarget(event)) return;
+      const key = toInputKey(event);
+      if (['W', 'A', 'S', 'D', 'ARROWUP', 'ARROWDOWN', 'ARROWLEFT', 'ARROWRIGHT'].includes(key)) {
+        remoteKeysRef.current[key] = false;
+        sendInput();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      remoteKeysRef.current = {};
+    };
+  }, [role]);
+
   const resetSimulation = useCallback(() => {
     suiteFrameRef.current = 0;
+    tangentialAvoidanceCacheRef.current.clear();
+    autopilotPathCacheRef.current.clear();
+    daaAllocationCacheRef.current = null;
     setActiveDroneId('alpha-1');
     setState({
       drones: createInitialDrones(),
@@ -1015,24 +1476,35 @@ export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNG
       const dt = Math.min(0.05, (currentTime - lastTime) / 1000);
       lastTime = currentTime;
 
-      if (isPlaying) {
+      if (isPlaying && role !== 'CLIENT') {
         setState((prevState) => {
           if (prevState.missionStatus && prevState.missionStatus !== 'ACTIVE') return prevState;
           if (!prevState.missionStarted) {
+            const remoteHasManualOverride = prevState.drones.some((drone) =>
+              drone.id === 'bravo-2' &&
+              drone.flightMode === 'MANUAL_OVERRIDE' &&
+              !drone.isDestroyed
+            );
+            const manualDroneId = role === 'HOST' && remoteHasManualOverride
+              ? 'bravo-2'
+              : activeDroneId;
             const manualDrone = prevState.drones.find((drone) =>
-              drone.id === activeDroneId &&
+              drone.id === manualDroneId &&
               drone.role === 'LEADER' &&
               drone.flightMode === 'MANUAL_OVERRIDE' &&
               !drone.isDestroyed
             );
             if (!manualDrone) return prevState;
 
+            const manualKeys = manualDrone.id === 'bravo-2' && role === 'HOST'
+              ? { ...keysRef.current, ...remoteKeysRef.current }
+              : keysRef.current;
             let inputX = 0;
             let inputY = 0;
-            if (keysRef.current['W'] || keysRef.current['ARROWUP']) inputY -= 1;
-            if (keysRef.current['S'] || keysRef.current['ARROWDOWN']) inputY += 1;
-            if (keysRef.current['A'] || keysRef.current['ARROWLEFT']) inputX -= 1;
-            if (keysRef.current['D'] || keysRef.current['ARROWRIGHT']) inputX += 1;
+            if (manualKeys['W'] || manualKeys['ARROWUP']) inputY -= 1;
+            if (manualKeys['S'] || manualKeys['ARROWDOWN']) inputY += 1;
+            if (manualKeys['A'] || manualKeys['ARROWLEFT']) inputX -= 1;
+            if (manualKeys['D'] || manualKeys['ARROWRIGHT']) inputX += 1;
             const hasThrust = inputX !== 0 || inputY !== 0;
             if (manualDrone.isLanded && !hasThrust) return prevState;
 
@@ -1096,6 +1568,7 @@ export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNG
 
           const gameTime = prevState.gameTime + dt;
           suiteFrameRef.current++;
+          const shouldReevaluateAutonomy = suiteFrameRef.current % 3 === 0;
           const shouldRunSuite = suiteFrameRef.current % 10 === 0;
 
           let updatedRadarDomes = prevState.radarDomes.map((radar) => ({
@@ -1114,6 +1587,73 @@ export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNG
           // 1. Follow existing convoy roads, replanning only when a new hazard blocks a route.
           let updatedTargets = prevState.targets.map((t) => {
             if (t.destroyed) return t;
+            if (isCityRoamerTarget(t)) {
+              const city = prevState.cities.find((candidate) => candidate.id === t.cityId);
+              if (!city) return t;
+              const routeSpeed = t.routeSpeed ?? 30;
+              let patrolSegmentIndex = t.patrolSegmentIndex;
+              let patrolSegmentProgress = t.patrolSegmentProgress;
+              let remainingDistance = routeSpeed * dt;
+              while (remainingDistance > 0) {
+                const segmentStart = t.patrolWaypoints[patrolSegmentIndex];
+                const segmentEnd = t.patrolWaypoints[
+                  (patrolSegmentIndex + 1) % t.patrolWaypoints.length
+                ];
+                const segmentLength = Math.hypot(
+                  segmentEnd.x - segmentStart.x,
+                  segmentEnd.y - segmentStart.y
+                );
+                const distanceToTurn = t.patrolDirection > 0
+                  ? segmentLength - patrolSegmentProgress
+                  : patrolSegmentProgress;
+                if (remainingDistance <= distanceToTurn) {
+                  patrolSegmentProgress += remainingDistance * t.patrolDirection;
+                  remainingDistance = 0;
+                } else {
+                  remainingDistance -= distanceToTurn;
+                  if (t.patrolDirection > 0) {
+                    patrolSegmentIndex = (patrolSegmentIndex + 1) % t.patrolWaypoints.length;
+                    patrolSegmentProgress = 0;
+                  } else {
+                    patrolSegmentIndex = (
+                      patrolSegmentIndex - 1 + t.patrolWaypoints.length
+                    ) % t.patrolWaypoints.length;
+                    const previousSegmentStart = t.patrolWaypoints[patrolSegmentIndex];
+                    const previousSegmentEnd = t.patrolWaypoints[
+                      (patrolSegmentIndex + 1) % t.patrolWaypoints.length
+                    ];
+                    patrolSegmentProgress = Math.hypot(
+                      previousSegmentEnd.x - previousSegmentStart.x,
+                      previousSegmentEnd.y - previousSegmentStart.y
+                    );
+                  }
+                }
+              }
+              const segmentStart = t.patrolWaypoints[patrolSegmentIndex];
+              const segmentEnd = t.patrolWaypoints[
+                (patrolSegmentIndex + 1) % t.patrolWaypoints.length
+              ];
+              const segmentLength = Math.hypot(
+                segmentEnd.x - segmentStart.x,
+                segmentEnd.y - segmentStart.y
+              );
+              const segmentFraction = patrolSegmentProgress / segmentLength;
+              return {
+                ...t,
+                patrolSegmentIndex,
+                patrolSegmentProgress,
+                position: {
+                  x: segmentStart.x + (segmentEnd.x - segmentStart.x) * segmentFraction,
+                  y: segmentStart.y + (segmentEnd.y - segmentStart.y) * segmentFraction,
+                },
+                velocity: {
+                  x: (segmentEnd.x - segmentStart.x) / segmentLength *
+                    routeSpeed * t.patrolDirection,
+                  y: (segmentEnd.y - segmentStart.y) / segmentLength *
+                    routeSpeed * t.patrolDirection,
+                },
+              };
+            }
             if (!t.routeId || t.routeProgress === undefined) return t;
             const route = prevState.highways.find((candidate) => candidate.id === t.routeId);
             if (!route) return t;
@@ -1179,15 +1719,17 @@ export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNG
                 activeBeams: [],
                 rtbActive: !drone.isDestroyed,
               }))
-            : assignTargetLocks(
+            : shouldReevaluateAutonomy
+            ? assignTargetLocks(
                 prevState.drones,
                 updatedTargets,
                 targetsUnderBomb,
                 assignmentMode
-              );
-          const dronesForMovement = prevState.rtbActive
+              )
+            : prevState.drones;
+          const dronesForMovement = prevState.rtbActive || !shouldReevaluateAutonomy
             ? assignedDrones
-            : assignWingmanStrikeTargets(assignedDrones, updatedTargets);
+            : assignWingmanStrikeTargets(assignedDrones, updatedTargets, activeRadarDomes);
 
           const avoidanceObstacles: AvoidanceObstacle[] = [
             ...activeNoFlyZones.map((zone) => ({
@@ -1229,6 +1771,13 @@ export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNG
               };
             }
             const isWingman = drone.role === 'WINGMAN';
+            const localKeys: Record<string, boolean> = drone.id === activeDroneId
+              ? keysRef.current
+              : {};
+            const remoteKeys: Record<string, boolean> = role === 'HOST' && drone.id === 'bravo-2'
+              ? remoteKeysRef.current
+              : {};
+            const keyPressed = (key: string) => Boolean(localKeys[key] || remoteKeys[key]);
             const squadLeader = isWingman && drone.squadLeaderId
               ? leadersById.get(drone.squadLeaderId)
               : undefined;
@@ -1236,12 +1785,13 @@ export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNG
             const isReturningToBase = prevState.rtbActive ||
               drone.rtbActive === true ||
               (isWingman && squadLeader?.isLanded === true);
-            const hasManualThrust = drone.id === activeDroneId &&
+            const hasManualThrust = (drone.id === activeDroneId ||
+              (role === 'HOST' && drone.id === 'bravo-2')) &&
               drone.flightMode === 'MANUAL_OVERRIDE' &&
-              (keysRef.current['W'] || keysRef.current['ARROWUP'] ||
-                keysRef.current['S'] || keysRef.current['ARROWDOWN'] ||
-                keysRef.current['A'] || keysRef.current['ARROWLEFT'] ||
-                keysRef.current['D'] || keysRef.current['ARROWRIGHT']);
+              (keyPressed('W') || keyPressed('ARROWUP') ||
+                keyPressed('S') || keyPressed('ARROWDOWN') ||
+                keyPressed('A') || keyPressed('ARROWLEFT') ||
+                keyPressed('D') || keyPressed('ARROWRIGHT'));
             const homeDistance = Math.hypot(
               drone.position.x - drone.homePad.x,
               drone.position.y - drone.homePad.y
@@ -1278,13 +1828,17 @@ export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNG
              let heading = drone.heading;
             const flightMode = isReturningToBase || isWingman ? 'AUTOPILOT' : drone.flightMode;
 
-            if (flightMode === 'MANUAL_OVERRIDE' && drone.role === 'LEADER' && drone.id === activeDroneId) {
+            if (
+              flightMode === 'MANUAL_OVERRIDE' &&
+              drone.role === 'LEADER' &&
+              (drone.id === activeDroneId || (role === 'HOST' && drone.id === 'bravo-2'))
+            ) {
                let ix = 0;
                let iy = 0;
-               if (keysRef.current['W'] || keysRef.current['ARROWUP']) iy -= 1;
-               if (keysRef.current['S'] || keysRef.current['ARROWDOWN']) iy += 1;
-               if (keysRef.current['A'] || keysRef.current['ARROWLEFT']) ix -= 1;
-               if (keysRef.current['D'] || keysRef.current['ARROWRIGHT']) ix += 1;
+               if (keyPressed('W') || keyPressed('ARROWUP')) iy -= 1;
+               if (keyPressed('S') || keyPressed('ARROWDOWN')) iy += 1;
+               if (keyPressed('A') || keyPressed('ARROWLEFT')) ix -= 1;
+               if (keyPressed('D') || keyPressed('ARROWRIGHT')) ix += 1;
 
                if (ix === 0 && iy === 0) {
                  // Zero drag: preserve the exact current velocity.
@@ -1313,11 +1867,13 @@ export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNG
                targetY = drone.position.y + velocity.y * dt;
             } else if (flightMode === 'AUTOPILOT') {
               if (isWingman) {
+                let wingmanGoal: Vector2D | null = null;
                 let activeStrikeTarget = strikeTargetId
                   ? updatedTargets.find((target) =>
                       target.id === strikeTargetId &&
                       target.type === 'CONVOY' &&
-                      !target.destroyed
+                      !target.destroyed &&
+                      isOutsideActiveRadarZones(target, activeRadarDomes)
                     )
                   : undefined;
                 if (
@@ -1333,6 +1889,7 @@ export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNG
                 }
 
                 if (isReturningToBase) {
+                  wingmanGoal = drone.homePad;
                   const dx = drone.homePad.x - drone.position.x;
                   const dy = drone.homePad.y - drone.position.y;
                   const distance = Math.hypot(dx, dy);
@@ -1346,6 +1903,7 @@ export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNG
                     velocity = { x: 0, y: 0 };
                   }
                 } else if (strikeTargetId && activeStrikeTarget && squadLeader) {
+                  wingmanGoal = activeStrikeTarget.position;
                   const dx = activeStrikeTarget.position.x - drone.position.x;
                   const dy = activeStrikeTarget.position.y - drone.position.y;
                   const distance = Math.hypot(dx, dy);
@@ -1370,6 +1928,7 @@ export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNG
                       gameTime,
                       activeRadarDomes
                     );
+                    wingmanGoal = slot;
                     const dx = slot.x - drone.position.x;
                     const dy = slot.y - drone.position.y;
                     const distance = Math.hypot(dx, dy);
@@ -1403,6 +1962,32 @@ export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNG
                     velocity = { x: 0, y: 0 };
                   }
                 }
+
+                if (wingmanGoal) {
+                  const avoidanceVelocity = getCachedTangentialAvoidanceVelocity(
+                    drone.position,
+                    wingmanGoal,
+                    heading,
+                    drone.velocity,
+                    drone.id,
+                    avoidanceObstacles,
+                    Math.hypot(velocity.x, velocity.y),
+                    shouldReevaluateAutonomy,
+                    routeAvoidanceKey,
+                    tangentialAvoidanceCacheRef.current
+                  );
+                  if (avoidanceVelocity) {
+                    velocity = avoidanceVelocity;
+                    targetX = drone.position.x + velocity.x * dt;
+                    targetY = drone.position.y + velocity.y * dt;
+
+                    const avoidanceHeading = Math.atan2(velocity.y, velocity.x);
+                    let headingDifference = avoidanceHeading - heading;
+                    headingDifference = Math.atan2(Math.sin(headingDifference), Math.cos(headingDifference));
+                    const turnRate = 2.6 * dt;
+                    heading += Math.max(-turnRate, Math.min(turnRate, headingDifference));
+                  }
+                }
               } else {
                 const lockedTarget = drone.targetLockId
                   ? updatedTargets.find((target) => target.id === drone.targetLockId && !target.destroyed)
@@ -1430,22 +2015,43 @@ export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNG
                   };
                 }
 
-                const path = executeDPPathfinder(
-                  drone.position,
-                  goal,
-                  activeRadarDomes,
-                  activeNoFlyZones,
-                  MAP_WIDTH,
-                  MAP_HEIGHT,
-                  DP_GRID_CELL_SIZE
-                );
-                dpPathfinderMs += path.metrics.dpPathfinderMs;
-                dpNodesEvaluated += path.metrics.dpNodesEvaluated;
+                const cachedPath = autopilotPathCacheRef.current.get(drone.id);
+                const goalChanged = cachedPath && Math.hypot(
+                  goal.x - cachedPath.goal.x,
+                  goal.y - cachedPath.goal.y
+                ) > 75;
+                let pathWaypoints: Vector2D[];
+                if (
+                  shouldReevaluateAutonomy ||
+                  !cachedPath ||
+                  cachedPath.obstacleKey !== routeAvoidanceKey ||
+                  goalChanged
+                ) {
+                  const path = executeDPPathfinder(
+                    drone.position,
+                    goal,
+                    activeRadarDomes,
+                    activeNoFlyZones,
+                    MAP_WIDTH,
+                    MAP_HEIGHT,
+                    DP_GRID_CELL_SIZE
+                  );
+                  dpPathfinderMs += path.metrics.dpPathfinderMs;
+                  dpNodesEvaluated += path.metrics.dpNodesEvaluated;
+                  pathWaypoints = path.waypoints;
+                  autopilotPathCacheRef.current.set(drone.id, {
+                    goal: { ...goal },
+                    waypoints: pathWaypoints,
+                    obstacleKey: routeAvoidanceKey,
+                  });
+                } else {
+                  pathWaypoints = cachedPath.waypoints;
+                }
 
-                const nextWaypoint = path.waypoints.find((waypoint, index) =>
+                const nextWaypoint = pathWaypoints.find((waypoint, index) =>
                   index > 0 && Math.hypot(waypoint.x - drone.position.x, waypoint.y - drone.position.y) > 24
                 ) || goal;
-                const lastWaypoint = path.waypoints[path.waypoints.length - 1];
+                const lastWaypoint = pathWaypoints[pathWaypoints.length - 1];
                 const movementGoal = lastWaypoint &&
                   Math.hypot(lastWaypoint.x - goal.x, lastWaypoint.y - goal.y) <= 40 &&
                   nextWaypoint === lastWaypoint
@@ -1475,14 +2081,17 @@ export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNG
                   heading += Math.max(-turnRate, Math.min(turnRate, headingDifference));
                 }
 
-                const avoidanceVelocity = getTangentialAvoidanceVelocity(
+                const avoidanceVelocity = getCachedTangentialAvoidanceVelocity(
                   drone.position,
                   goal,
                   heading,
                   drone.velocity,
                   drone.id,
                   avoidanceObstacles,
-                  returnSpeed
+                  returnSpeed,
+                  shouldReevaluateAutonomy,
+                  routeAvoidanceKey,
+                  tangentialAvoidanceCacheRef.current
                 );
                 if (avoidanceVelocity) {
                   velocity = avoidanceVelocity;
@@ -1813,7 +2422,8 @@ export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNG
           const allocatingDrones = survivingDrones.filter((drone) =>
             drone.role === 'LEADER' && !drone.rtbActive
           );
-          const allConvoysNeutralized = neutralizedCount >= INITIAL_CONVOY_COUNT &&
+          const totalConvoys = prevState.targets.filter((target) => target.type === 'CONVOY').length;
+          const allConvoysNeutralized = neutralizedCount >= totalConvoys &&
             activeTrucks.length === 0 &&
             activeBombs.length === 0;
           const rtbActive = prevState.rtbActive || allConvoysNeutralized;
@@ -1831,20 +2441,38 @@ export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNG
             ? 'COMPLETE'
             : missionFailed ? 'FAILED' : 'ACTIVE';
           const qtRes = executeQuadtree(updatedTargets, MAP_WIDTH, MAP_HEIGHT);
-          const greedyRes = executeGreedyAllocator(allocatingDrones, targetsNotUnderBomb);
-          const activeTargets = (rtbActive ? [] : targetsNotUnderBomb)
-            .sort((left, right) => right.value - left.value)
-            .slice(0, 8);
-          const hungarianStartedAt = performance.now();
-          const assignment = solveOptimalAssignment(allocatingDrones, activeTargets);
-          const hungarianMs = performance.now() - hungarianStartedAt;
-          const greedyDistance = greedyRes.beams.reduce((total, beam) => {
-            const drone = updatedDrones.find((candidate) => candidate.id === beam.droneId);
-            const target = updatedTargets.find((candidate) => candidate.id === beam.targetId);
-            return total + (drone && target
-              ? Math.hypot(drone.position.x - target.position.x, drone.position.y - target.position.y)
-              : 0);
-          }, 0);
+          let allocationCache = daaAllocationCacheRef.current;
+          if (
+            shouldReevaluateAutonomy ||
+            !allocationCache ||
+            allocationCache.assignmentMode !== assignmentMode ||
+            droneDestroyedThisFrame ||
+            neutralizedCount !== prevState.neutralizedCount
+          ) {
+            const greedyRes = executeGreedyAllocator(allocatingDrones, targetsNotUnderBomb);
+            const activeTargets = (rtbActive ? [] : targetsNotUnderBomb)
+              .sort((left, right) => right.value - left.value)
+              .slice(0, 8);
+            const hungarianStartedAt = performance.now();
+            const assignment = solveOptimalAssignment(allocatingDrones, activeTargets);
+            const hungarianMs = performance.now() - hungarianStartedAt;
+            const greedyDistance = greedyRes.beams.reduce((total, beam) => {
+              const drone = updatedDrones.find((candidate) => candidate.id === beam.droneId);
+              const target = updatedTargets.find((candidate) => candidate.id === beam.targetId);
+              return total + (drone && target
+                ? Math.hypot(drone.position.x - target.position.x, drone.position.y - target.position.y)
+                : 0);
+            }, 0);
+            allocationCache = {
+              assignmentMode,
+              greedyRes,
+              assignment,
+              hungarianMs,
+              greedyDistance,
+            };
+            daaAllocationCacheRef.current = allocationCache;
+          }
+          const { greedyRes, assignment, hungarianMs, greedyDistance } = allocationCache;
           const beams = rtbActive
             ? []
             : assignmentMode === 'HUNGARIAN'
@@ -1995,8 +2623,17 @@ export function useGameLoop(isPlaying: boolean, assignmentMode: 'GREEDY' | 'HUNG
 
     animationFrameId = requestAnimationFrame(updateLoop);
     return () => cancelAnimationFrame(animationFrameId);
-  }, [isPlaying, activeDroneId, assignmentMode]);
+  }, [isPlaying, activeDroneId, assignmentMode, role]);
 
-  return { state, setState, resetSimulation, activeDroneId, setActiveDroneId };
+  return {
+    state,
+    setState,
+    resetSimulation,
+    activeDroneId,
+    setActiveDroneId,
+    role,
+    playerCount,
+    remoteIsRunning,
+  };
 }
 

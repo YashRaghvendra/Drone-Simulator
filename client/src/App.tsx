@@ -14,17 +14,29 @@ export default function App() {
     zoom: 1.15,
   });
 
-  const { state, setState, resetSimulation, activeDroneId, setActiveDroneId } = useGameLoop(
-    isPlaying,
-    assignmentMode
-  );
+  const {
+    state,
+    setState,
+    resetSimulation,
+    activeDroneId,
+    setActiveDroneId,
+    role,
+    playerCount,
+    remoteIsRunning,
+  } = useGameLoop(isPlaying, assignmentMode);
 
   const activeDrone = state.drones.find((d) => d.id === activeDroneId && !d.isDestroyed);
-  const cockpitDrone = activeDrone ?? state.drones.find((drone) =>
+  const cockpitDrone = activeDrone ?? (role === 'CLIENT'
+    ? state.drones.find((drone) => drone.id === 'bravo-2')
+    : undefined) ?? state.drones.find((drone) =>
     drone.role === 'LEADER' && !drone.isDestroyed
   ) ?? state.drones.find((drone) => !drone.isDestroyed);
 
   useEffect(() => {
+    if (role === 'CLIENT') {
+      if (activeDroneId !== 'bravo-2') setActiveDroneId('bravo-2');
+      return;
+    }
     if (state.drones.some((drone) =>
       drone.id === activeDroneId && !drone.isDestroyed
     )) return;
@@ -32,13 +44,16 @@ export default function App() {
       drone.role === 'LEADER' && !drone.isDestroyed
     ) ?? state.drones.find((drone) => !drone.isDestroyed);
     if (replacement) setActiveDroneId(replacement.id);
-  }, [state.drones, activeDroneId, setActiveDroneId]);
+  }, [state.drones, activeDroneId, setActiveDroneId, role]);
+
+  const simulationIsPlaying = role === 'CLIENT' ? remoteIsRunning : isPlaying;
 
   useEffect(() => {
     if (state.missionStatus && state.missionStatus !== 'ACTIVE') setIsPlaying(false);
   }, [state.missionStatus]);
 
   const handleCanvasClick = (pos: { x: number; y: number }) => {
+    if (role === 'CLIENT') return;
     // Add No-Fly Zone / trap or set waypoint on click
     setState((prevState) => {
       const newNoFlyZones = [
@@ -87,6 +102,13 @@ export default function App() {
             <span className="text-[10px] font-bold tracking-wider text-rose-300">NEUTRALIZED:</span>
             <span className="text-sm font-bold tabular-nums text-rose-100">{state.neutralizedCount}</span>
           </div>
+          {role && (
+            <div className="ml-1 rounded-md border border-cyan-500/25 bg-cyan-500/5 px-2.5 py-1 font-mono text-[10px] tracking-wide text-cyan-200/80">
+              {role === 'HOST'
+                ? playerCount > 1 ? 'HOST: ALPHA [1P] | 2-LAPTOP LINKED' : 'HOST: ALPHA [1P]'
+                : 'CLIENT: BRAVO [2P]'}
+            </div>
+          )}
         </div>
 
         {/* Active Drone Selector */}
@@ -95,7 +117,9 @@ export default function App() {
             <Crosshair className="w-3.5 h-3.5 text-cyan-400" /> Active Drone:
           </span>
           {state.drones.filter((drone) =>
-            drone.role === 'LEADER' && !drone.isDestroyed
+            drone.role === 'LEADER' &&
+            !drone.isDestroyed &&
+            (role !== 'CLIENT' || drone.id === 'bravo-2')
           ).map((leader) => {
             const isAlpha = leader.id.startsWith('alpha-');
             const label = leader.id.replace('alpha-', 'Alpha-').replace('bravo-', 'Bravo-');
@@ -119,7 +143,7 @@ export default function App() {
 
         {/* Simulation Controls */}
         <div className="flex items-center gap-3">
-          {!state.missionStarted && (
+          {role !== 'CLIENT' && !state.missionStarted && (
             <button
               type="button"
               onClick={startMission}
@@ -129,20 +153,21 @@ export default function App() {
             </button>
           )}
           <button
-            disabled={state.missionStatus !== 'ACTIVE'}
+            disabled={role === 'CLIENT' || state.missionStatus !== 'ACTIVE'}
             onClick={() => setIsPlaying(!isPlaying)}
             className={`px-4 py-2 rounded-xl text-xs font-bold uppercase tracking-wider flex items-center gap-2 border transition-all ${
-              isPlaying
+              simulationIsPlaying
                 ? 'bg-amber-500/20 border-amber-500/40 text-amber-300 hover:bg-amber-500/30'
                 : 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/30'
             } disabled:cursor-not-allowed disabled:opacity-50`}
           >
-            {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-            {isPlaying ? 'Pause Sim' : 'Resume Sim'}
+            {simulationIsPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+            {simulationIsPlaying ? 'Pause Sim' : 'Resume Sim'}
           </button>
           <button
+            disabled={role === 'CLIENT'}
             onClick={restartSimulation}
-            className="px-4 py-2 rounded-xl text-xs font-bold uppercase tracking-wider flex items-center gap-2 bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 transition-all shadow-lg shadow-rose-950/40"
+            className="px-4 py-2 rounded-xl text-xs font-bold uppercase tracking-wider flex items-center gap-2 bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 transition-all shadow-lg shadow-rose-950/40 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <RotateCcw className="w-4 h-4" /> Reset Simulation
           </button>

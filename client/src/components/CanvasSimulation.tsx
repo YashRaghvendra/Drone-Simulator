@@ -1210,8 +1210,6 @@ export default function CanvasSimulation({
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
       if (missile.trail.length > 1) {
-        ctx.shadowColor = '#fb923c';
-        ctx.shadowBlur = 14;
         ctx.strokeStyle = 'rgba(251, 146, 60, 0.72)';
         ctx.lineWidth = 8;
         ctx.beginPath();
@@ -1220,13 +1218,10 @@ export default function CanvasSimulation({
           else ctx.lineTo(point.x, point.y);
         });
         ctx.stroke();
-        ctx.shadowBlur = 5;
         ctx.strokeStyle = 'rgba(255, 247, 237, 0.95)';
         ctx.lineWidth = 3;
         ctx.stroke();
       }
-      ctx.shadowColor = '#f43f5e';
-      ctx.shadowBlur = 18;
       ctx.fillStyle = '#e11d48';
       ctx.beginPath();
       ctx.arc(missile.x, missile.y, 7, 0, Math.PI * 2);
@@ -1259,8 +1254,6 @@ export default function CanvasSimulation({
 
       if (viewCamera.zoom < 0.22) {
         const markerRadius = 7 / viewCamera.zoom;
-        ctx.shadowColor = '#fbbf24';
-        ctx.shadowBlur = markerRadius * 0.8;
         ctx.fillStyle = '#fbbf24';
         ctx.beginPath();
         ctx.moveTo(markerRadius, 0);
@@ -1269,18 +1262,14 @@ export default function CanvasSimulation({
         ctx.lineTo(0, markerRadius * 0.65);
         ctx.closePath();
         ctx.fill();
-        ctx.shadowBlur = 0;
         ctx.strokeStyle = '#fff7ed';
         ctx.lineWidth = 1.5 / viewCamera.zoom;
         ctx.stroke();
       } else {
-        ctx.shadowColor = 'rgba(251, 191, 36, 0.75)';
-        ctx.shadowBlur = 8;
         ctx.fillStyle = '#d97706';
         ctx.fillRect(-21, -10, 28, 20);
         ctx.fillStyle = '#fbbf24';
         ctx.fillRect(7, -9, 14, 18);
-        ctx.shadowBlur = 0;
 
         ctx.strokeStyle = '#fff7ed';
         ctx.lineWidth = 1.5 / viewCamera.zoom;
@@ -1297,14 +1286,11 @@ export default function CanvasSimulation({
           ctx.fill();
         }
 
-        ctx.shadowColor = '#fef3c7';
-        ctx.shadowBlur = 7;
         ctx.fillStyle = '#fff7ed';
         ctx.beginPath();
         ctx.arc(19, -5, 2, 0, Math.PI * 2);
         ctx.arc(19, 5, 2, 0, Math.PI * 2);
         ctx.fill();
-        ctx.shadowBlur = 0;
 
         ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
         ctx.fillRect(-21, -16, 42, 3);
